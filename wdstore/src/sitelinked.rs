@@ -17,6 +17,10 @@
 //! has an EN or FR label and description, unless it is one of BULK's kinds (scholarly articles, genes, proteins,
 //! chemical compounds, stars and galaxies, taxa, Wikimedia pages); an entity with a page is kept whatever its kind,
 //! except Wikimedia's own pages.
+//!
+//! `--from-chunk N` resumes a stopped pass: the output is cut back to its last whole line, the pass starts at chunk N
+//! (at or before the chunk that line came from), skips every entity up to and including that line's, then appends.
+//! The file is flushed after every chunk.
 use std::io::Write;
 
 use crate::model::Value;
@@ -33,16 +37,24 @@ const BULK: [&str; 16] = ["Q13442814", "Q7187", "Q8054", "Q11173", "Q523", "Q318
                           "Q16521", "Q4167836", "Q4167410", "Q11266439", "Q13406463", "Q17633526", "Q30612"];
 const WIKIMEDIA: [&str; 4] = ["Q4167836", "Q4167410", "Q11266439", "Q13406463"];
 
-pub fn sitelinked(st: &Store, out: &str, all: bool) -> Result<String, String> {
+pub fn sitelinked(st: &Store, out: &str, all: bool, from: usize) -> Result<String, String> {
     let t0 = std::time::Instant::now();
-    let mut f = std::io::BufWriter::new(std::fs::File::create(out).map_err(|e| e.to_string())?);
+    let mut after = if from > 0 { last_id(out)? } else { None };
+    let file = if from > 0 { std::fs::OpenOptions::new().append(true).open(out) } else { std::fs::File::create(out) };
+    let mut f = std::io::BufWriter::new(file.map_err(|e| e.to_string())?);
+    if let Some(l) = &after { eprintln!("  sitelinked: resuming at chunk {from}, after {l}"); }
     let (mut items, mut kept, mut dated) = (0u64, 0u64, 0u64);
     let n = st.hot_chunks();
-    for k in 0..n {
+    for k in from..n {
+        if after.is_some() && k > from + 20 { return Err(format!("{:?} not found in chunks {from}..{}", after, k)); }
         st.nodes.seen.borrow_mut().clear();
         let ents = st.hot_chunk(k)?;
         let seen = st.nodes.seen.borrow().clone();
         for e in ents {
+            if let Some(l) = &after {
+                if e.id.map(|i| i.text()).as_deref() == Some(l.as_str()) { after = None; }
+                continue;
+            }
             items += 1;
             let wiki: Vec<&str> = e.sitelinks.iter().filter_map(|(site, _)| match site.as_str() {
                 "https://en.wikipedia.org/" => Some("en"),
@@ -83,7 +95,8 @@ pub fn sitelinked(st: &Store, out: &str, all: bool) -> Result<String, String> {
             let line = serde_json::json!({"id": e.id.map(|i| i.text()), "wiki": wiki, "names": names, "kinds": kinds, "times": times, "facts": facts});
             writeln!(f, "{line}").map_err(|e| e.to_string())?;
         }
-        if k % 50 == 0 || k + 1 == n {
+        f.flush().map_err(|e| e.to_string())?;
+        if k % 10 == 0 || k + 1 == n {
             eprintln!("  sitelinked: chunk {}/{n}, {items} items, {kept} with a page, {dated} dated, {} s", k + 1, t0.elapsed().as_secs());
         }
     }
@@ -91,4 +104,20 @@ pub fn sitelinked(st: &Store, out: &str, all: bool) -> Result<String, String> {
     let snap = crate::snapshot::at(&st.dir, None)?.hash;
     Ok(format!("{items} hot items; {kept} kept (all: {all}), {dated} of them dated; snapshot {snap}; {} s",
                t0.elapsed().as_secs()))
+}
+
+/// Cut `out` back to its last whole line and return that line's id (None for an empty file).
+fn last_id(out: &str) -> Result<Option<String>, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut fh = std::fs::OpenOptions::new().read(true).write(true).open(out).map_err(|e| e.to_string())?;
+    let len = fh.metadata().map_err(|e| e.to_string())?.len();
+    let back = len.min(1 << 20);
+    fh.seek(SeekFrom::Start(len - back)).map_err(|e| e.to_string())?;
+    let mut tail = Vec::new();
+    fh.read_to_end(&mut tail).map_err(|e| e.to_string())?;
+    let Some(end) = tail.iter().rposition(|&b| b == b'\n') else { return Ok(None) };
+    fh.set_len(len - back + end as u64 + 1).map_err(|e| e.to_string())?;
+    let start = tail[..end].iter().rposition(|&b| b == b'\n').map(|i| i + 1).unwrap_or(0);
+    let v: serde_json::Value = serde_json::from_slice(&tail[start..end]).map_err(|e| e.to_string())?;
+    Ok(v["id"].as_str().map(str::to_string))
 }
