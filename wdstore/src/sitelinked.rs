@@ -10,15 +10,30 @@
 //!              P569 P570 (birth, death), P571 P576 (inception, end), P577 (publication), P585 (point in time),
 //!              P580 P582 (start, end) -- as [pid, literal as written, precision, calendar], the precision and the
 //!              calendar from the statement's value node (null when it has none)
+//!   facts      its best-rank item-valued statements on the properties in FACTS, as [pid, Q-id] (the reader names them)
 //! The literal keeps the dump's numbering (XSD 1.1: year 0 is 1 BC); the reader turns it into years.
+//!
+//! `wdstore sitelinked <dir> <out.jsonl> all` (0109, Nick: more coverage) also keeps every entity without a page that
+//! has an EN or FR label and description, unless it is one of BULK's kinds (scholarly articles, genes, proteins,
+//! chemical compounds, stars and galaxies, taxa, Wikimedia pages); an entity with a page is kept whatever its kind,
+//! except Wikimedia's own pages.
 use std::io::Write;
 
 use crate::model::Value;
 use crate::store::Store;
 
 const DATING: [u32; 8] = [569, 570, 571, 576, 577, 585, 580, 582];
+/// occupation, citizenship, birth / death place, country, located in, author, director, genre, country of origin,
+/// position, educated at, employer, member of, party, language, award, part of, continent, capital, official
+/// language, currency, founded by, headquarters, performer, composer, creator, manufacturer, father, mother, spouse,
+/// religion, field of work, notable work, instance of
+pub const FACTS: [u32; 35] = [106, 27, 19, 20, 17, 131, 50, 57, 136, 495, 39, 69, 108, 463, 102, 1412, 166, 361, 30, 36,
+                              37, 38, 112, 159, 175, 86, 170, 176, 22, 25, 26, 140, 101, 800, 31];
+const BULK: [&str; 16] = ["Q13442814", "Q7187", "Q8054", "Q11173", "Q523", "Q318", "Q2247863", "Q83373", "Q1153690",
+                          "Q16521", "Q4167836", "Q4167410", "Q11266439", "Q13406463", "Q17633526", "Q30612"];
+const WIKIMEDIA: [&str; 4] = ["Q4167836", "Q4167410", "Q11266439", "Q13406463"];
 
-pub fn sitelinked(st: &Store, out: &str) -> Result<String, String> {
+pub fn sitelinked(st: &Store, out: &str, all: bool) -> Result<String, String> {
     let t0 = std::time::Instant::now();
     let mut f = std::io::BufWriter::new(std::fs::File::create(out).map_err(|e| e.to_string())?);
     let (mut items, mut kept, mut dated) = (0u64, 0u64, 0u64);
@@ -34,16 +49,26 @@ pub fn sitelinked(st: &Store, out: &str) -> Result<String, String> {
                 "https://fr.wikipedia.org/" => Some("fr"),
                 _ => None,
             }).collect();
-            if wiki.is_empty() { continue; }
+            let kinds0: Vec<String> = e.statements.iter().filter(|s| s.best && s.rank as u8 != 0 && s.pid == 31)
+                .filter_map(|s| if let Value::Entity(c) = &s.value { Some(c.text()) } else { None }).collect();
+            let is = |set: &[&str]| kinds0.iter().any(|k| set.contains(&k.as_str()));
+            if is(&WIKIMEDIA) { continue; }
+            if wiki.is_empty() {
+                if !all || is(&BULK) { continue; }
+                let has = |kind: u8| e.names.iter().any(|x| x.kind as u8 == kind && matches!(x.lang.as_str(), "en" | "fr"));
+                if !has(0) || !has(2) { continue; }
+            }
             kept += 1;
             let names: Vec<serde_json::Value> = e.names.iter()
                 .filter(|x| matches!(x.lang.as_str(), "en" | "fr" | "mul"))
                 .map(|x| serde_json::json!([x.lang, x.kind as u8, x.text])).collect();
             let mut kinds = Vec::new();
             let mut times = Vec::new();
+            let mut facts = Vec::new();
             for s in &e.statements {
                 if !s.best || s.rank as u8 == 0 { continue; }
                 if s.pid == 31 { if let Value::Entity(c) = &s.value { kinds.push(c.text()); } }
+                if FACTS.contains(&s.pid) { if let Value::Entity(c) = &s.value { facts.push(serde_json::json!([s.pid, c.text()])); } }
                 if !DATING.contains(&s.pid) { continue; }
                 let Value::Typed { lit, .. } = &s.value else { continue };
                 let node = match s.value_node.as_ref().and_then(|h| seen.get(h)) {
@@ -55,7 +80,7 @@ pub fn sitelinked(st: &Store, out: &str) -> Result<String, String> {
                 times.push(serde_json::json!([s.pid, lit, prec, field("wikibase:timeCalendarModel")]));
             }
             if !times.is_empty() { dated += 1; }
-            let line = serde_json::json!({"id": e.id.map(|i| i.text()), "wiki": wiki, "names": names, "kinds": kinds, "times": times});
+            let line = serde_json::json!({"id": e.id.map(|i| i.text()), "wiki": wiki, "names": names, "kinds": kinds, "times": times, "facts": facts});
             writeln!(f, "{line}").map_err(|e| e.to_string())?;
         }
         if k % 50 == 0 || k + 1 == n {
@@ -64,6 +89,6 @@ pub fn sitelinked(st: &Store, out: &str) -> Result<String, String> {
     }
     f.flush().map_err(|e| e.to_string())?;
     let snap = crate::snapshot::at(&st.dir, None)?.hash;
-    Ok(format!("{items} hot items; {kept} with an EN or FR Wikipedia page, {dated} of them dated; snapshot {snap}; {} s",
+    Ok(format!("{items} hot items; {kept} kept (all: {all}), {dated} of them dated; snapshot {snap}; {} s",
                t0.elapsed().as_secs()))
 }
