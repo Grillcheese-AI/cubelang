@@ -37,6 +37,7 @@ pub mod nodes;
 pub mod resume;
 pub mod reverse;
 pub mod serve;
+pub mod sitelinked;
 pub mod snapshot;
 pub mod spill;
 pub mod store;
