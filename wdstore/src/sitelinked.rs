@@ -46,7 +46,7 @@ pub fn sitelinked(st: &Store, out: &str, all: bool, from: usize) -> Result<Strin
     let (mut items, mut kept, mut dated) = (0u64, 0u64, 0u64);
     let n = st.hot_chunks();
     for k in from..n {
-        if after.is_some() && k > from + 20 { return Err(format!("{:?} not found in chunks {from}..{}", after, k)); }
+        if after.is_some() && k > from + 60 { return Err(format!("{:?} not found in chunks {from}..{}", after, k)); }
         st.nodes.seen.borrow_mut().clear();
         let ents = st.hot_chunk(k)?;
         let seen = st.nodes.seen.borrow().clone();
